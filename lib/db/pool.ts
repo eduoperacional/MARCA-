@@ -11,6 +11,8 @@ const TRANSIENT_MESSAGES = [
   /Connection terminated unexpectedly/i,
   /Client network socket disconnected before secure TLS connection was established/i,
   /Connection terminated due to connection timeout/i,
+  // Mesmo timeout de handshake quando vem direto do pg.Client (o pg-pool o reembala com a mensagem acima).
+  /^timeout expired$/i,
   // Enviado pelo proxy do Neon (AuthError::UserTimeout) quando o startup/SCRAM não termina a tempo.
   // Ocorre antes de qualquer query, então repetir é seguro. Falha de senha (28P01) continua sem retry.
   /^Authentication timed out$/i,
@@ -23,26 +25,68 @@ export function isTransientConnectionError(error: unknown): boolean {
   return TRANSIENT_MESSAGES.some((pattern) => pattern.test(error.message))
 }
 
+export const POOL_DEFAULTS = {
+  max: 5,
+  // Fecha conexões ociosas antes que o Neon/proxy ou a suspensão da função as derrubem silenciosamente.
+  idleTimeoutMillis: 5_000,
+  // Limite de cada tentativa de handshake (TCP + TLS + startup + SCRAM). Um handshake saudável com o
+  // Neon leva bem menos de 1 s; passando disso o socket está travado e uma nova tentativa é mais rápida
+  // do que continuar esperando. O despertar da compute é disparado na primeira tentativa.
+  connectionTimeoutMillis: 5_000,
+} satisfies PoolConfig
+
+/**
+ * Tempo máximo somado de todas as tentativas de abrir uma conexão. Sem esse teto, três handshakes
+ * travados seguidos bloqueavam a renderização por ~3 × timeout (24,5 s com o limite anterior de 8 s).
+ */
+export const CONNECT_BUDGET_MS = 12_000
+
 export type ConnectRetryOptions = {
   retries?: number
   baseDelayMs?: number
+  /** Teto do tempo total; não inicia uma tentativa que não caberia nele. */
+  budgetMs?: number
+  /** Duração máxima de uma tentativa, usada para decidir se a próxima cabe no orçamento. */
+  attemptTimeoutMs?: number
   sleep?: (ms: number) => Promise<void>
-  onRetry?: (error: unknown, attempt: number) => void
+  now?: () => number
+  onRetry?: (error: unknown, attempt: number, elapsedMs: number) => void
+  onRecovered?: (attempts: number, elapsedMs: number) => void
+  onGiveUp?: (error: unknown, attempts: number, elapsedMs: number) => void
 }
 
 const defaultSleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms))
 
 export async function connectWithRetry<T>(
   connectOnce: () => Promise<T>,
-  { retries = 2, baseDelayMs = 150, sleep = defaultSleep, onRetry }: ConnectRetryOptions = {},
+  {
+    retries = 2,
+    baseDelayMs = 150,
+    budgetMs = CONNECT_BUDGET_MS,
+    attemptTimeoutMs = POOL_DEFAULTS.connectionTimeoutMillis,
+    sleep = defaultSleep,
+    now = Date.now,
+    onRetry,
+    onRecovered,
+    onGiveUp,
+  }: ConnectRetryOptions = {},
 ): Promise<T> {
+  const startedAt = now()
   for (let attempt = 0; ; attempt++) {
     try {
-      return await connectOnce()
+      const connection = await connectOnce()
+      if (attempt > 0) onRecovered?.(attempt + 1, now() - startedAt)
+      return connection
     } catch (error) {
-      if (attempt >= retries || !isTransientConnectionError(error)) throw error
-      onRetry?.(error, attempt + 1)
-      await sleep(baseDelayMs * 2 ** attempt)
+      if (!isTransientConnectionError(error)) throw error
+      const elapsed = now() - startedAt
+      const delay = baseDelayMs * 2 ** attempt
+      if (attempt >= retries || elapsed + delay + attemptTimeoutMs > budgetMs) {
+        onGiveUp?.(error, attempt + 1, elapsed)
+        throw error
+      }
+      onRetry?.(error, attempt + 1, elapsed)
+      await sleep(delay)
     }
   }
 }
@@ -68,14 +112,6 @@ export function installConnectRetry(pool: Pool, options: ConnectRetryOptions = {
   return pool
 }
 
-export const POOL_DEFAULTS = {
-  max: 5,
-  // Fecha conexões ociosas antes que o Neon/proxy ou a suspensão da função as derrubem silenciosamente.
-  idleTimeoutMillis: 5_000,
-  // Sem isso, um handshake travado espera indefinidamente.
-  connectionTimeoutMillis: 8_000,
-} satisfies PoolConfig
-
 function describe(error: unknown): string {
   if (!(error instanceof Error)) return String(error)
   const code = (error as { code?: unknown }).code
@@ -89,8 +125,15 @@ export function createPool(config: PoolConfig, retry: ConnectRetryOptions = {}):
     console.error(`[db] conexão ociosa encerrada pelo servidor (${describe(error)}); o pool vai abrir outra quando necessário.`)
   })
   return installConnectRetry(pool, {
-    onRetry: (error, attempt) => {
-      console.warn(`[db] falha transitória ao conectar (${describe(error)}); nova tentativa ${attempt}.`)
+    attemptTimeoutMs: pool.options.connectionTimeoutMillis,
+    onRetry: (error, attempt, elapsedMs) => {
+      console.warn(`[db] falha transitória ao conectar (${describe(error)}) após ${elapsedMs} ms; nova tentativa ${attempt}.`)
+    },
+    onRecovered: (attempts, elapsedMs) => {
+      console.warn(`[db] conexão estabelecida na tentativa ${attempts} (${elapsedMs} ms no total).`)
+    },
+    onGiveUp: (error, attempts, elapsedMs) => {
+      console.error(`[db] falha persistente ao conectar após ${attempts} tentativa(s) em ${elapsedMs} ms (${describe(error)}).`)
     },
     ...retry,
   })

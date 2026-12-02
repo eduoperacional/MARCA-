@@ -9,6 +9,7 @@ import { ImagePlus, Loader2, Pencil, Store, Trash2, Upload } from "lucide-react"
 import { toast } from "sonner"
 
 import { Button } from "@/components/ui/button"
+import { exportLogo, LOGO_FILE_EXTENSION } from "@/lib/logo-export"
 import {
   Dialog,
   DialogContent,
@@ -95,29 +96,26 @@ async function makeCroppedImage(source: string, area: CropArea) {
   image.src = source
   await image.decode()
 
-  for (const size of OUTPUT_SIZES) {
-    const canvas = document.createElement("canvas")
-    canvas.width = size
-    canvas.height = size
-    const context = canvas.getContext("2d")
-    if (!context) throw new Error("Não foi possível preparar a imagem neste navegador.")
-    context.imageSmoothingEnabled = true
-    context.imageSmoothingQuality = "high"
-    context.drawImage(image, area.x, area.y, area.width, area.height, 0, 0, size, size)
-
-    for (const quality of [0.84, 0.72, 0.6]) {
-      const output = await new Promise<Blob>((resolve, reject) => {
-        canvas.toBlob((blob) => {
-          if (blob) resolve(blob)
-          else reject(new Error("Não foi possível gerar a imagem recortada."))
-        }, "image/webp", quality)
-      })
-      if (output.type !== "image/webp") throw new Error("Este navegador não consegue exportar a imagem em WebP.")
-      if (output.size <= MAX_PREVIEW_BYTES) return output
-    }
-  }
-
-  throw new Error("A imagem ainda ficou muito grande após a otimização. Tente um recorte mais simples.")
+  return exportLogo(
+    (size, type, quality) => {
+      const canvas = document.createElement("canvas")
+      canvas.width = size
+      canvas.height = size
+      const context = canvas.getContext("2d")
+      if (!context) throw new Error("Não foi possível preparar a imagem neste navegador.")
+      // JPEG não tem canal alfa: sem fundo, áreas transparentes viram preto.
+      if (type === "image/jpeg") {
+        context.fillStyle = "#ffffff"
+        context.fillRect(0, 0, size, size)
+      }
+      context.imageSmoothingEnabled = true
+      context.imageSmoothingQuality = "high"
+      context.drawImage(image, area.x, area.y, area.width, area.height, 0, 0, size, size)
+      return new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, type, quality))
+    },
+    OUTPUT_SIZES,
+    MAX_PREVIEW_BYTES,
+  )
 }
 
 export function BusinessLogoEditor({
@@ -181,9 +179,9 @@ export function BusinessLogoEditor({
     setBusy(true)
     setError(null)
     try {
-      const image = await makeCroppedImage(sourceUrl, cropArea)
+      const { blob, type } = await makeCroppedImage(sourceUrl, cropArea)
       const formData = new FormData()
-      formData.append("file", image, "logomarca.webp")
+      formData.append("file", blob, `logomarca.${LOGO_FILE_EXTENSION[type]}`)
       const response = await fetch("/api/business-profile/logo", { method: "POST", body: formData })
       const result = (await response.json().catch(() => ({}))) as { logoUrl?: string; error?: string }
       if (!response.ok || !result.logoUrl) throw new Error(result.error || "Não foi possível enviar a logomarca.")

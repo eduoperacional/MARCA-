@@ -6,7 +6,7 @@ import { revalidatePath } from "next/cache"
 import { authorize } from "@/lib/business"
 import { db } from "@/lib/db"
 import { businesses } from "@/lib/db/schema"
-import { MAX_LOGO_UPLOAD_BYTES, normalizeBusinessLogo } from "@/lib/business-profile-image"
+import { isLogoUploadType, MAX_LOGO_UPLOAD_BYTES, normalizeBusinessLogo } from "@/lib/business-profile-image"
 import { rateLimit } from "@/lib/rate-limit"
 
 const MAX_REQUEST_BYTES = MAX_LOGO_UPLOAD_BYTES + 256_000
@@ -64,13 +64,13 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ error: "Não foi possível ler o arquivo enviado." }, { status: 400 })
   }
 
-  if (!(file instanceof File) || file.type !== "image/webp" || file.size === 0 || file.size > MAX_LOGO_UPLOAD_BYTES) {
-    return NextResponse.json({ error: "Envie uma imagem WebP válida, com até 2,8 MB após a otimização." }, { status: 400 })
+  if (!(file instanceof File) || !isLogoUploadType(file.type) || file.size === 0 || file.size > MAX_LOGO_UPLOAD_BYTES) {
+    return NextResponse.json({ error: "Envie uma imagem WebP, PNG ou JPEG válida, com até 2,8 MB após a otimização." }, { status: 400 })
   }
 
   let optimized: Buffer
   try {
-    optimized = await normalizeBusinessLogo(Buffer.from(await file.arrayBuffer()))
+    optimized = await normalizeBusinessLogo(Buffer.from(await file.arrayBuffer()), file.type)
   } catch {
     return NextResponse.json({ error: "A imagem não pôde ser validada ou otimizada. Escolha outro arquivo." }, { status: 400 })
   }
