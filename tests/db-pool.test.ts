@@ -4,7 +4,7 @@ import { after, describe, test } from "node:test"
 
 import pg from "pg"
 
-import { connectWithRetry, createPool, isTransientConnectionError, POOL_DEFAULTS } from "@/lib/db/pool"
+import { CONNECT_BUDGET_MS, connectWithRetry, createPool, isTransientConnectionError, POOL_DEFAULTS } from "@/lib/db/pool"
 
 const noWait = { sleep: async () => {} }
 
@@ -27,7 +27,8 @@ function errorResponse(fields: Record<string, string>): Buffer {
   return Buffer.concat([header, body])
 }
 
-type Behaviour = "drop" | "tls-drop" | "auth-timeout" | "ok"
+// "hang": aceita o TCP e nunca responde ao startup, como um proxy travado ou uma compute que não acorda.
+type Behaviour = "drop" | "tls-drop" | "auth-timeout" | "hang" | "ok"
 
 async function startFakeServer(behaviour: (index: number) => Behaviour): Promise<FakeServer> {
   let count = 0
@@ -39,6 +40,7 @@ async function startFakeServer(behaviour: (index: number) => Behaviour): Promise
     const mode = behaviour(count++)
     socket.once("data", () => {
       if (mode === "drop") return socket.destroy()
+      if (mode === "hang") return
       if (mode === "tls-drop") {
         socket.write("S")
         // Encerra com FIN ao receber o ClientHello: o mesmo efeito de um proxy que fecha durante o handshake.
@@ -174,6 +176,36 @@ describe("connectWithRetry", () => {
     assert.equal(calls, 3)
   })
 
+  test("não inicia tentativa que estouraria o orçamento e informa tentativas e tempo", async () => {
+    let clock = 0
+    let calls = 0
+    const gaveUp: Array<[number, number]> = []
+    await assert.rejects(
+      connectWithRetry(
+        async () => {
+          calls++
+          clock += 5_000
+          throw new Error("Connection terminated due to connection timeout")
+        },
+        {
+          now: () => clock,
+          sleep: async (ms) => void (clock += ms),
+          budgetMs: 12_000,
+          attemptTimeoutMs: 5_000,
+          onGiveUp: (_error, attempts, elapsed) => gaveUp.push([attempts, elapsed]),
+        },
+      ),
+      /connection timeout/,
+    )
+    assert.equal(calls, 2)
+    assert.deepEqual(gaveUp, [[2, 10_150]])
+  })
+
+  test("padrões limitam o pior caso de timeouts seguidos a ~10 s (antes ~24,5 s)", () => {
+    assert.equal(POOL_DEFAULTS.connectionTimeoutMillis, 5_000)
+    assert.ok(CONNECT_BUDGET_MS < 3 * POOL_DEFAULTS.connectionTimeoutMillis)
+  })
+
   test("aplica backoff exponencial entre tentativas", async () => {
     const waits: number[] = []
     await connectWithRetry(
@@ -255,6 +287,71 @@ describe("createPool", () => {
     await assert.rejects(pool.query("select 1"), /Connection terminated unexpectedly/)
     await pool.end()
     assert.equal(server.connections(), 3)
+  })
+
+  test("handshake travado gera os erros reais de timeout do pg (Client e Pool), ambos transitórios", async () => {
+    const server = await serve(() => "hang")
+    const client = new pg.Client({ connectionString: connectionString(server.port), connectionTimeoutMillis: 200 })
+    const clientError = await client.connect().then(
+      () => assert.fail("deveria expirar"),
+      (reason: Error) => reason,
+    )
+    assert.equal(clientError.message, "timeout expired")
+    assert.equal(isTransientConnectionError(clientError), true)
+
+    const pool = new pg.Pool({ connectionString: connectionString(server.port), connectionTimeoutMillis: 200 })
+    const poolError = await pool.connect().then(
+      () => assert.fail("deveria expirar"),
+      (reason: Error) => reason,
+    )
+    await pool.end()
+    assert.equal(poolError.message, "Connection terminated due to connection timeout")
+    assert.equal(isTransientConnectionError(poolError), true)
+  })
+
+  test("handshake travado uma vez: nova tentativa conecta e registra a recuperação", async () => {
+    const server = await serve((index) => (index === 0 ? "hang" : "ok"))
+    const recovered: number[] = []
+    const pool = createPool(
+      { connectionString: connectionString(server.port), connectionTimeoutMillis: 200 },
+      { ...noWait, onRecovered: (attempts) => recovered.push(attempts) },
+    )
+    const client = await pool.connect()
+    client.release()
+    await pool.end()
+    assert.equal(server.connections(), 2)
+    assert.deepEqual(recovered, [2])
+  })
+
+  test("handshake sempre travado respeita o orçamento total em vez de esperar 3 × timeout", async () => {
+    const server = await serve(() => "hang")
+    const gaveUp: number[] = []
+    const pool = createPool(
+      { connectionString: connectionString(server.port), connectionTimeoutMillis: 200 },
+      { ...noWait, budgetMs: 700, onGiveUp: (_error, attempts) => gaveUp.push(attempts) },
+    )
+    const startedAt = Date.now()
+    await assert.rejects(pool.connect(), { message: "Connection terminated due to connection timeout" })
+    const elapsed = Date.now() - startedAt
+    await pool.end()
+    assert.equal(server.connections(), 2)
+    assert.deepEqual(gaveUp, [2])
+    assert.ok(elapsed < 600, `levou ${elapsed} ms`)
+  })
+
+  test("pool saturado expira na fila sem novas tentativas nem novas conexões", async () => {
+    const server = await serve(() => "ok")
+    const retried: unknown[] = []
+    const pool = createPool(
+      { connectionString: connectionString(server.port), max: 1, connectionTimeoutMillis: 200 },
+      { ...noWait, onRetry: (error) => retried.push(error) },
+    )
+    const held = await pool.connect()
+    await assert.rejects(pool.connect(), /timeout exceeded when trying to connect/)
+    held.release()
+    await pool.end()
+    assert.equal(server.connections(), 1)
+    assert.equal(retried.length, 0)
   })
 
   test("erro não transitório no pool.connect() não gera nova tentativa", async () => {

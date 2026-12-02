@@ -6,7 +6,7 @@ import { PGlite } from "@electric-sql/pglite"
 import sharp from "sharp"
 
 import { normalizeInstagramUrl, normalizeWebsiteUrl } from "@/lib/business-profile"
-import { MAX_LOGO_UPLOAD_BYTES, normalizeBusinessLogo } from "@/lib/business-profile-image"
+import { isLogoUploadType, MAX_LOGO_UPLOAD_BYTES, normalizeBusinessLogo } from "@/lib/business-profile-image"
 
 test("normaliza usuário e URL de perfil do Instagram", () => {
   assert.deepEqual(normalizeInstagramUrl("@marca.ai"), { value: "https://www.instagram.com/marca.ai/" })
@@ -37,12 +37,43 @@ test("valida, reduz e mantém logotipos em WebP", async () => {
   assert.ok(output.byteLength <= MAX_LOGO_UPLOAD_BYTES)
 })
 
-test("rejeita bytes que não são uma imagem WebP", async () => {
+test("rejeita bytes inválidos e conteúdo que não corresponde ao tipo declarado", async () => {
   await assert.rejects(() => normalizeBusinessLogo(Buffer.from("not an image")))
   const png = await sharp({
     create: { width: 16, height: 16, channels: 4, background: { r: 0, g: 0, b: 0, alpha: 1 } },
   }).png().toBuffer()
-  await assert.rejects(() => normalizeBusinessLogo(png), /WebP/)
+  await assert.rejects(() => normalizeBusinessLogo(png), /WebP, PNG ou JPEG/)
+  await assert.rejects(() => normalizeBusinessLogo(png, "image/jpeg"), /WebP, PNG ou JPEG/)
+  const gif = await sharp({
+    create: { width: 16, height: 16, channels: 4, background: { r: 0, g: 0, b: 0, alpha: 1 } },
+  }).gif().toBuffer()
+  await assert.rejects(() => normalizeBusinessLogo(gif, "image/png"), /WebP, PNG ou JPEG/)
+})
+
+test("aceita PNG do fallback do Safari, converte para WebP e preserva a transparência", async () => {
+  const png = await sharp({
+    create: { width: 1600, height: 1600, channels: 4, background: { r: 200, g: 30, b: 90, alpha: 0 } },
+  }).png().toBuffer()
+  const output = await normalizeBusinessLogo(png, "image/png")
+  const metadata = await sharp(output).metadata()
+  assert.equal(metadata.format, "webp")
+  assert.equal(metadata.hasAlpha, true)
+  assert.ok(metadata.width && metadata.width <= 1200)
+  const { data } = await sharp(output).ensureAlpha().raw().toBuffer({ resolveWithObject: true })
+  assert.equal(data[3], 0)
+})
+
+test("aceita JPEG como último recurso e converte para WebP", async () => {
+  const jpeg = await sharp({
+    create: { width: 512, height: 512, channels: 3, background: { r: 255, g: 255, b: 255 } },
+  }).jpeg().toBuffer()
+  const metadata = await sharp(await normalizeBusinessLogo(jpeg, "image/jpeg")).metadata()
+  assert.equal(metadata.format, "webp")
+})
+
+test("isLogoUploadType aceita só WebP, PNG e JPEG", () => {
+  for (const type of ["image/webp", "image/png", "image/jpeg"]) assert.equal(isLogoUploadType(type), true)
+  for (const type of ["image/gif", "image/svg+xml", "", "toString"]) assert.equal(isLogoUploadType(type), false)
 })
 
 test("adiciona links sociais sem alterar o perfil já salvo e pode rodar novamente", async () => {
